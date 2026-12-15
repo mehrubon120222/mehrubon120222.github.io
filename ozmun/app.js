@@ -105,7 +105,9 @@
     async init() {
       const [db, user] = await Promise.all([useCap('db', 12000), useCap('user', 12000)]);
       if (db && user && typeof user.id === 'function') {
-        try { const uid = await withTimeout(user.id(), 8000); if (uid && uid !== '__timeout') { CAP.db = db; CAP.user = user; this.uid = uid; this.mode = 'cloud'; } } catch (e) { }
+        let canWrite = null; try { canWrite = await withTimeout(user.can('data.write'), 6000); } catch (e) { }
+        try { const uid = await withTimeout(user.id(), 8000); if (uid && uid !== '__timeout' && canWrite !== false) { CAP.db = db; CAP.user = user; this.uid = uid; this.mode = 'cloud'; } } catch (e) { }
+        if (this.mode !== 'cloud') CAP.user = user; // меҳмони берун аз ташкилот: маълумот дар браузер
         if (this.mode === 'cloud') { try { const m = await withTimeout(user.me(), 5000); if (m && m !== '__timeout' && m.email) this.claudeEmail = String(m.email); } catch (e) { } }
       }
     },
@@ -159,6 +161,84 @@
     }
   };
 
+  // ================= фаъолият (барои панели маъмур) =================
+  // Ҳар корбар танҳо ҳуҷҷати худро менависад: activity/<id>. Маъмур (соҳиби саҳифа) ҳамаро мебинад.
+  const ACTV = { doc: null, pend: 0, ans: 0, lastInput: Date.now(), busy: false, ready: false, admin: false };
+  ['click', 'keydown', 'touchstart', 'scroll'].forEach(ev => window.addEventListener(ev, () => { ACTV.lastInput = Date.now(); }, { passive: true }));
+  async function actStart() {
+    if (Store.mode !== 'cloud') return;
+    try { ACTV.admin = !!(CAP.user && await CAP.user.isOwner()); } catch (e) { ACTV.admin = false; }
+    try {
+      const d = await Store.getDoc('activity/' + Store.uid);
+      const now = Date.now();
+      ACTV.doc = Object.assign({ uid: Store.uid, first: now, last: now, total: 0, sessions: 0, answers: 0, days: {}, accts: {} }, d || {});
+      ACTV.doc.sessions++; ACTV.doc.last = now;
+      ACTV.doc.accts = Object.assign({}, ACTV.doc.accts, { [acct.id]: { name: acct.name, email: acct.email, last: now } });
+      ACTV.ready = true; actFlush(true);
+    } catch (e) { ACTV.ready = false; }
+    if (acct && S.tab === 'stats') render();
+  }
+  setInterval(() => { // ҳар 30 сония: вақти фаъол (саҳифа намоён ва дар 5 дақиқаи охир амал буд)
+    if (!acct || !ACTV.ready || document.visibilityState !== 'visible' || Date.now() - ACTV.lastInput > 300000) return;
+    ACTV.pend += 30; if (ACTV.pend >= 120) actFlush();
+  }, 30000);
+  async function actFlush(force) {
+    if (!ACTV.ready || ACTV.busy || (!force && !ACTV.pend && !ACTV.ans)) return;
+    ACTV.busy = true;
+    const d = ACTV.doc, k = dayKey(today()), add = ACTV.pend, ans = ACTV.ans; ACTV.pend = 0; ACTV.ans = 0;
+    d.total += add; d.answers += ans; d.last = Date.now();
+    const days = Object.assign({}, d.days); days[k] = (days[k] || 0) + add;
+    const keys = Object.keys(days).sort(); while (keys.length > 60) delete days[keys.shift()];
+    d.days = days;
+    try { await CAP.db.doc('activity/' + Store.uid).set(JSON.parse(JSON.stringify(d))); } catch (e) { ACTV.pend += add; ACTV.ans += ans; }
+    ACTV.busy = false;
+  }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { actFlush(); if (Store.mode === 'cloud') Store.flush(); } });
+  const fmtDur = sec => { sec = Math.round(sec || 0); const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60); return h ? h + ' соат ' + m + ' дақ' : m ? m + ' дақ' : (sec ? '<1 дақ' : '0'); };
+  const ADM = { list: null, unsub: null, err: '' };
+  function admSubscribe() {
+    if (ADM.unsub || !CAP.db) return;
+    const timer = setTimeout(() => { if (!ADM.list) { ADM.err = 'Маълумот бор нашуд — саҳифаро нав кунед.'; if (S.tab === 'admin') render(); } }, 10000);
+    try {
+      ADM.unsub = CAP.db.collection('activity').onSnapshot(snap => {
+        clearTimeout(timer); ADM.err = '';
+        ADM.list = snap.docs.map(d => d.data()).filter(Boolean);
+        if (S.tab === 'admin') render();
+      }, err => { clearTimeout(timer); ADM.err = 'Дастрасӣ нест: ' + (err && err.message || ''); if (S.tab === 'admin') render(); });
+    } catch (e) { ADM.err = 'Хато ҳангоми боргирӣ'; }
+  }
+  function vAdmin() {
+    if (!ACTV.admin) return '<h1>Панели маъмур</h1><div class="card"><p>Ин бахш танҳо барои соҳиби барнома аст.</p></div>';
+    admSubscribe();
+    if (!ADM.list) return '<h1>Панели маъмур</h1><div class="card"><p class="muted">' + esc(ADM.err || 'Боргирӣ…') + '</p></div>';
+    const t = dayKey(today()), wk = []; for (let d = today() - 6; d <= today(); d++) wk.push(dayKey(d));
+    const rows = ADM.list.slice().sort((a, b) => (b.last || 0) - (a.last || 0));
+    const sumToday = rows.reduce((s, r) => s + ((r.days || {})[t] || 0), 0);
+    const activeToday = rows.filter(r => ((r.days || {})[t] || 0) > 0 || (r.last && dayNum(r.last) === today())).length;
+    const total = rows.reduce((s, r) => s + (r.total || 0), 0);
+    let x = '<div class="row between"><h1 style="margin:0">🛡 Панели маъмур</h1><button class="btn sm" data-act="tab" data-arg="stats">← Бозгашт</button></div><p class="small muted">Танҳо шумо (соҳиби саҳифа) инро мебинед. Маълумот ҳангоми истифода худкор нав мешавад.</p>' +
+      '<div class="grid3"><div class="stat"><span>Корбарон</span><b>' + rows.length + '</b></div><div class="stat"><span>Имрӯз фаъол</span><b>' + activeToday + '</b></div><div class="stat"><span>Вақт имрӯз</span><b style="font-size:1.15rem">' + fmtDur(sumToday) + '</b></div></div>' +
+      '<p class="small muted" style="margin:10px 0 14px">Вақти умумии ҳамаи корбарон: <b>' + fmtDur(total) + '</b></p>';
+    x += '<div class="card"><h2>Корбарон</h2>' + (rows.length ? '' : '<p class="muted">Ҳоло касе ворид нашудааст.</p>');
+    rows.forEach(r => {
+      const accts = Object.values(r.accts || {});
+      const nm = accts.map(a => a.name).filter(Boolean).join(', ') || 'Корбар';
+      const em = accts.map(a => a.email).filter(Boolean).join(', ');
+      const w = wk.map(k => (r.days || {})[k] || 0), mx = Math.max(60, ...w);
+      x += '<div class="list-item"><div class="row between" style="align-items:flex-start"><div><b>' + esc(nm) + '</b>' + (r.uid === Store.uid ? ' <span class="pill">шумо</span>' : '') + '<br><span class="small muted">' + esc(em) + ' · <span data-uid="' + esc(r.uid) + '"></span></span></div>' +
+        '<span class="pill ' + (r.last && Date.now() - r.last < 600000 ? 'ok' : '') + '">' + (r.last && Date.now() - r.last < 600000 ? '● ҳозир онлайн' : 'охирин: ' + (r.last ? fmtDate(r.last) : '—')) + '</span></div>' +
+        '<div class="grid3" style="margin-top:10px"><div><span class="small muted">Имрӯз</span><br><b>' + fmtDur((r.days || {})[t]) + '</b></div><div><span class="small muted">Ҳамагӣ</span><br><b>' + fmtDur(r.total) + '</b></div><div><span class="small muted">Воридшавӣ / ҷавоб</span><br><b>' + (r.sessions || 0) + ' / ' + (r.answers || 0) + '</b></div></div>' +
+        '<div class="chart" style="height:44px;margin-top:10px" title="7 рӯзи охир">' + w.map((v, i) => '<div style="height:' + Math.round(v / mx * 100) + '%" title="' + wk[i] + ': ' + fmtDur(v) + '"></div>').join('') + '</div>' +
+        '<p class="small muted" style="margin:6px 0 0">Аввалин ворид: ' + (r.first ? fmtDate(r.first) : '—') + '</p></div>';
+    });
+    x += '</div><div class="card small muted">Вақт танҳо вақте ҳисоб мешавад, ки саҳифа кушода аст ва корбар дар 5 дақиқаи охир амале кардааст. Ҷавобҳо, пешрафт ва паролҳои корбарон хусусӣ мемонанд — маъмур онҳоро намебинад.</div>';
+    afterFns.push(async () => {
+      if (!CAP.user || !CAP.user.profiles) return;
+      try { const ids = rows.map(r => r.uid).filter(Boolean); const ps = await CAP.user.profiles(ids); document.querySelectorAll('[data-uid]').forEach(el => { const p = ps && ps[el.dataset.uid]; el.textContent = p && p.name ? 'Claude: ' + p.name : ''; }); } catch (e) { }
+    });
+    return x;
+  }
+
   // ================= ҳолат =================
   let acct = null; // ҳисоби ҷорӣ
   let me = null;   // пешрафти ҷорӣ
@@ -172,7 +252,7 @@
   // ================= такрори фосилавӣ =================
   const INT = [0, 1, 2, 4, 8, 16, 32];
   function card(id) { return me.cards[id] || { b: 0, due: 0, r: 0, w: 0, lw: false }; }
-  function bump(ok) { me.last = Date.now(); const k = today(); me.daily[k] = (me.daily[k] || 0) + 1; if (ok) me.xp = (me.xp || 0) + 10; else me.xp = (me.xp || 0) + 2; }
+  function bump(ok) { me.last = Date.now(); ACTV.ans++; const k = today(); me.daily[k] = (me.daily[k] || 0) + 1; if (ok) me.xp = (me.xp || 0) + 10; else me.xp = (me.xp || 0) + 2; }
   function grade(id, g) {
     const c = Object.assign({}, card(id)), t = today();
     if (g === 0) { c.b = 1; c.due = t; c.w++; c.lw = true; }
@@ -240,7 +320,7 @@
         '<div id="fstep"></div><button class="btn primary block" style="margin-top:14px" type="submit" id="fsub">Давом</button></form>' +
         '<button class="btn ghost block" data-act="auth-mode" data-arg="login" style="margin-top:6px">← Бозгашт ба воридшавӣ</button>';
     }
-    const note = Store.mode === 'cloud' ? '🔒 Ҳисоб ва пешрафт дар фазои хусусии шумо дар Claude нигоҳ дошта мешаванд ва дар ҳамаи дастгоҳҳо дастрасанд.' : 'Ҳисоб ва пешрафт дар ҳамин браузер нигоҳ дошта мешаванд.';
+    const note = Store.mode === 'cloud' ? '🔒 Ҳисоб ва пешрафт дар фазои хусусии шумо дар Claude нигоҳ дошта мешаванд ва дар ҳамаи дастгоҳҳо дастрасанд. Маъмури барнома танҳо номи ҳисоб, почта ва вақти истифодаро мебинад.' : 'Ҳисоб ва пешрафт дар ҳамин браузер нигоҳ дошта мешаванд.';
     app.innerHTML = '<div class="auth">' + authArt() + '<div class="auth-form"><div class="card">' + f + '<p class="small muted" style="margin:16px 0 0">' + note + '</p></div></div></div>';
     bindAuth();
   }
@@ -330,10 +410,10 @@
     SET.lastEmail = a.email; SET.remember = remember ? a.id : null; SET.rememberDefault = remember;
     await Store.saveSettings(SET);
     lset('ozmun.remember', remember ? a.id : null);
-    S.tab = 'home'; render(); preloadCaps();
+    S.tab = 'home'; render(); preloadCaps(); actStart();
   }
   async function logout() {
-    stopTimer(); stopListen(); await Store.flush();
+    stopTimer(); stopListen(); await actFlush(); ACTV.ready = false; await Store.flush();
     SET.remember = null; await Store.saveSettings(SET); lset('ozmun.remember', null);
     acct = null; me = null; S.practice = S.test = S.quiz = null; S.auth = 'login'; S.authEmail = '';
     renderAuth();
@@ -344,7 +424,7 @@
   function shell(inner) {
     const s = streak();
     return '<div class="topbar"><div class="in"><div class="brandmark"><img src="icon.svg" width="32" height="32" alt=""><span>Озмун</span></div><div class="who">' +
-      (s ? '<span class="chip fire" title="Рӯзҳои пай дар пай">🔥 ' + s + '</span>' : '') + '<span class="chip" title="Сатҳ">⭐ ' + lvl() + '</span>' +
+      (s ? '<span class="chip fire" title="Рӯзҳои пай дар пай">🔥 ' + s + '</span>' : '') + '<span class="chip" title="Сатҳ">⭐ ' + lvl() + '</span>' + (ACTV.admin ? '<button class="chip" style="border:0" data-act="tab" data-arg="admin" title="Панели маъмур">🛡</button>' : '') +
       '<button class="avatar" data-act="tab" data-arg="stats" title="' + esc(acct.name) + '">' + esc((acct.name || '?')[0]).toUpperCase() + '</button></div></div></div>' +
       '<div class="wrap">' + inner + '</div>' +
       '<nav class="tabs"><div class="in">' + TABS.map(t => '<button data-act="tab" data-arg="' + t[0] + '" class="' + (S.tab === t[0] ? 'on' : '') + '"' + (S.tab === t[0] ? ' aria-current="page"' : '') + '>' + I[t[1]] + '<span>' + t[2] + '</span></button>').join('') + '</div></nav>';
@@ -352,7 +432,7 @@
   let afterFns = [];
   function render() {
     if (!acct) return renderAuth();
-    const f = { home: vHome, practice: vPractice, test: vTest, quiz: vQuiz, list: vList, stats: vStats }[S.tab] || vHome;
+    const f = { home: vHome, practice: vPractice, test: vTest, quiz: vQuiz, list: vList, stats: vStats, admin: vAdmin }[S.tab] || vHome;
     app.innerHTML = shell(f());
     const fs = afterFns; afterFns = []; fs.forEach(fn => fn());
   }
@@ -800,6 +880,7 @@
     const hist = me.history.slice(-15).reverse();
     const nm = { test: 'Тест', mock: 'Имтиҳон', 'quiz-tf': 'Рост ё нодуруст', 'quiz-rev': 'Саволро ёбед', 'quiz-gap': 'Ҷойи холӣ' };
     if (hist.length) x += '<div class="card"><h2>Таърих</h2><table><tr><th>Сана</th><th>Навъ</th><th>Натиҷа</th></tr>' + hist.map(h => '<tr><td>' + fmtDate(h.d) + '</td><td>' + (nm[h.type] || esc(h.type)) + '</td><td>' + h.s + ' / ' + h.n + '</td></tr>').join('') + '</table></div>';
+    if (ACTV.admin) x += '<div class="card" style="border-color:var(--brand)"><div class="row between"><div><h2 style="margin:0">🛡 Панели маъмур</h2><p class="small muted" style="margin:4px 0 0">Кӣ ворид шуд ва чӣ қадар вақт истифода мебарад</p></div><button class="btn primary" data-act="tab" data-arg="admin">Кушодан</button></div></div>';
     x += vReminders() + vInstall();
     x += '<div class="card"><h2>Ҳисоби ман</h2><p class="small muted" style="margin-top:0">' + esc(acct.email) + (Store.mode === 'cloud' ? ' · 🔒 дар ҳамаи дастгоҳҳо ҳамоҳанг мешавад' : '') + '</p>' +
       '<div class="grid2"><div><label for="sg">Ҳадафи рӯз</label><select id="sg">' + [10, 20, 30, 50, 80].map(v => '<option' + (v === me.goal ? ' selected' : '') + '>' + v + '</option>').join('') + '</select></div><div><label for="sx">Санаи озмун</label><input id="sx" type="date" value="' + esc(me.examDate || '') + '"></div></div>' +
@@ -912,7 +993,7 @@
       else if (r.pick != null && e.key === 'Enter') ACT['quiz-next']();
     }
   });
-  window.addEventListener('pagehide', () => { if (Store.mode === 'cloud') Store.flush(); });
+  window.addEventListener('pagehide', () => { actFlush(); if (Store.mode === 'cloud') Store.flush(); });
 
   // ================= оғоз =================
   (async function boot() {
