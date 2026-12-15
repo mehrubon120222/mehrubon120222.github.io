@@ -84,7 +84,11 @@
   const SETS = [{ id: 'A', name: 'Рӯйхати расмӣ (саволҳои эҳтимолӣ)' }, { id: 'B', name: 'Моҳир (саволу ҷавоб)' }];
 
   // ================= имкониятҳои Claude =================
-  const CAP = { db: null, user: null, sample: null, dict: null, tts: null };
+  const CAP = { db: null, user: null, sample: null, dict: null, tts: null, dl: null };
+  const ON_GH = /github\.io$/.test(location.hostname);
+  const APP_URL = ON_GH ? location.origin + '/ozmun/' : 'https://claude.ai/artifact/E6XDDSJ9uuv3T73wc7CFJP';
+  const GH_URL = 'https://mehrubon120222.github.io/ozmun/';
+  let installEvt = null; window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvt = e; });
   function useCap(name, ms) {
     try { if (!window.claude || typeof window.claude.use !== 'function') return Promise.resolve(null); return withTimeout(window.claude.use(name), ms || 15000).then(v => v === '__timeout' ? null : v, () => null); }
     catch (e) { return Promise.resolve(null); }
@@ -162,13 +166,13 @@
   const S = { tab: 'home', auth: 'login', authEmail: '', practice: null, test: null, quiz: null, list: { q: '', scope: 'all', open: {} }, timer: null, listen: null };
   const app = $('#app');
   function stopTimer() { if (S.timer) { clearInterval(S.timer); S.timer = null; } }
-  function blankProgress() { return { goal: 20, cards: {}, daily: {}, history: [], fav: [], best: {}, xp: 0, examDate: '' }; }
+  function blankProgress() { return { goal: 20, cards: {}, daily: {}, history: [], fav: [], best: {}, xp: 0, examDate: '', last: Date.now(), rem: { mode: 'interval', every: 3, from: '09:00', to: '21:00', times: '09:00, 13:00, 18:00, 21:00', notify: false } }; }
   function saveMe() { if (me.history.length > 300) me.history = me.history.slice(-300); Store.saveProgress(acct.id, me); }
 
   // ================= такрори фосилавӣ =================
   const INT = [0, 1, 2, 4, 8, 16, 32];
   function card(id) { return me.cards[id] || { b: 0, due: 0, r: 0, w: 0, lw: false }; }
-  function bump(ok) { const k = today(); me.daily[k] = (me.daily[k] || 0) + 1; if (ok) me.xp = (me.xp || 0) + 10; else me.xp = (me.xp || 0) + 2; }
+  function bump(ok) { me.last = Date.now(); const k = today(); me.daily[k] = (me.daily[k] || 0) + 1; if (ok) me.xp = (me.xp || 0) + 10; else me.xp = (me.xp || 0) + 2; }
   function grade(id, g) {
     const c = Object.assign({}, card(id)), t = today();
     if (g === 0) { c.b = 1; c.due = t; c.w++; c.lw = true; }
@@ -322,7 +326,7 @@
     let p = preloaded || null;
     if (!p) { try { p = await Store.loadProgress(a.id); } catch (e) { p = null; } }
     if (!p) p = lget('ozmun.backup.' + a.id, null) || blankProgress();
-    me = Object.assign(blankProgress(), p);
+    me = Object.assign(blankProgress(), p); if (!me.rem || typeof me.rem !== 'object') me.rem = blankProgress().rem;
     SET.lastEmail = a.email; SET.remember = remember ? a.id : null; SET.rememberDefault = remember;
     await Store.saveSettings(SET);
     lset('ozmun.remember', remember ? a.id : null);
@@ -353,6 +357,79 @@
     const fs = afterFns; afterFns = []; fs.forEach(fn => fn());
   }
 
+  // ================= ёдраскунӣ =================
+  const toMin = t => { const m = /^(\d{1,2}):(\d{2})$/.exec(String(t).trim()); return m ? Math.min(23, +m[1]) * 60 + Math.min(59, +m[2]) : null; };
+  const fromMin = m => String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+  function remTimes() {
+    const r = me.rem || {}; let out = [];
+    if (r.mode === 'times') out = String(r.times || '').split(/[,\s;]+/).map(toMin).filter(v => v != null);
+    else { const a = toMin(r.from), b = toMin(r.to), e = Math.max(1, +r.every || 3) * 60; if (a != null && b != null) for (let m = a; m <= b; m += e) out.push(m); }
+    return Array.from(new Set(out)).sort((x, y) => x - y).slice(0, 24);
+  }
+  function dueReminder() { // охирин вақти гузаштаи имрӯза, ки баъд аз он машқ нашудааст
+    const ts = remTimes(); if (!ts.length) return null;
+    const now = new Date(), nm = now.getHours() * 60 + now.getMinutes();
+    const past = ts.filter(m => m <= nm).pop(); if (past == null) return null;
+    const at = new Date(now); at.setHours(Math.floor(past / 60), past % 60, 0, 0);
+    return (me.last || 0) < at.getTime() ? fromMin(past) : null;
+  }
+  function buildIcs() {
+    const ts = remTimes(), d = new Date(), pad = n => String(n).padStart(2, '0');
+    const ymd = '' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate());
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+    const until = me.examDate ? ';UNTIL=' + me.examDate.replace(/-/g, '') + 'T235959' : '';
+    const L = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Ozmun//Practice reminders//TG', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH', 'X-WR-CALNAME:Озмун — машқ'];
+    ts.forEach(m => {
+      const hm = fromMin(m).replace(':', '');
+      L.push('BEGIN:VEVENT', 'UID:ozmun-' + hm + '-' + acct.id + '@ozmun', 'DTSTAMP:' + stamp, 'DTSTART:' + ymd + 'T' + hm + '00', 'DURATION:PT15M', 'RRULE:FREQ=DAILY' + until,
+        'SUMMARY:📚 Озмун: вақти машқ', 'DESCRIPTION:' + (me.goal || 20) + ' саволро такрор кунед: ' + APP_URL, 'URL:' + APP_URL,
+        'BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:Озмун: вақти машқ!', 'TRIGGER:PT0M', 'END:VALARM', 'END:VEVENT');
+    });
+    L.push('END:VCALENDAR'); return L.join('\r\n') + '\r\n';
+  }
+  async function saveFile(filename, text, mime) {
+    if (!ON_GH) {
+      const dl = CAP.dl || (CAP.dl = await useCap('downloads', 8000));
+      if (dl) { try { await dl.save({ filename, data: new Blob([text], { type: mime }) }); return true; } catch (e) { if (e && (e.code === 'declined' || e.code === 'cancelled')) return false; } }
+    }
+    try { const url = URL.createObjectURL(new Blob([text], { type: mime })); const a = document.createElement('a'); a.href = url; a.download = filename; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 4000); return true; } catch (e) { return false; }
+  }
+  // огоҳиномаи браузер — танҳо вақте ки барнома кушода аст
+  let lastNotified = '';
+  setInterval(() => {
+    if (!me || !me.rem || !me.rem.notify || !('Notification' in window) || Notification.permission !== 'granted') return;
+    const now = new Date(), key = dayKey(today()) + ' ' + fromMin(now.getHours() * 60 + now.getMinutes());
+    if (lastNotified === key || remTimes().indexOf(now.getHours() * 60 + now.getMinutes()) < 0) return;
+    lastNotified = key;
+    const body = 'Вақти машқ! Имрӯз ' + (me.daily[today()] || 0) + '/' + (me.goal || 20) + ' савол.';
+    (navigator.serviceWorker && navigator.serviceWorker.getRegistration ? navigator.serviceWorker.getRegistration() : Promise.resolve(null))
+      .then(reg => reg ? reg.showNotification('📚 Озмун', { body, icon: 'icon-192.png', tag: 'ozmun' }) : new Notification('📚 Озмун', { body })).catch(() => { try { new Notification('📚 Озмун', { body }); } catch (e) { } });
+  }, 20000);
+  let lastDue = null;
+  setInterval(() => { if (!me || S.tab !== 'home') return; const d = dueReminder(); if (d !== lastDue) { lastDue = d; const ae = document.activeElement; if (!ae || !/INPUT|TEXTAREA|SELECT/.test(ae.tagName)) render(); } }, 60000);
+  function vReminders() {
+    const r = me.rem, ts = remTimes();
+    const canNotify = 'Notification' in window;
+    return '<div class="card" id="rem"><h2>⏰ Ёдраскунӣ</h2><p class="small muted" style="margin-top:0">Вақтҳои машқро худатон интихоб кунед. Дар асосӣ ҳангоми расидани вақт хабар пайдо мешавад, ва онҳоро ба тақвими телефон ҳамчун занг (alarm) илова кардан мумкин аст.</p>' +
+      '<div class="seg" style="max-width:420px"><button data-act="rem-mode" data-arg="interval" class="' + (r.mode !== 'times' ? 'on' : '') + '">Ҳар чанд соат</button><button data-act="rem-mode" data-arg="times" class="' + (r.mode === 'times' ? 'on' : '') + '">Вақтҳои дақиқ</button></div>' +
+      (r.mode === 'times' ? '<label for="rt">Вақтҳо (бо вергул)</label><input id="rt" type="text" inputmode="numeric" value="' + esc(r.times) + '" placeholder="09:00, 13:00, 18:00">'
+        : '<div class="grid3"><div><label for="re2">Ҳар</label><select id="re2">' + [1, 2, 3, 4].map(v => '<option value="' + v + '"' + (+r.every === v ? ' selected' : '') + '>' + v + ' соат</option>').join('') + '</select></div><div><label for="rf">Аз</label><input id="rf" type="time" value="' + esc(r.from) + '"></div><div><label for="rto">То</label><input id="rto" type="time" value="' + esc(r.to) + '"></div></div>') +
+      '<p class="small" style="margin:12px 0 0"><b>Ҳар рӯз:</b> ' + (ts.length ? ts.map(fromMin).join(' · ') : '<span class="muted">вақт интихоб нашудааст</span>') + '</p>' +
+      '<div class="row" style="margin-top:12px"><button class="btn primary" data-act="rem-ics"' + (ts.length ? '' : ' disabled') + '>📅 Ба тақвими телефон илова кунед</button>' +
+      (canNotify ? '<label class="check" style="margin:0"><input id="rn2" type="checkbox"' + (r.notify ? ' checked' : '') + '> Огоҳинома дар браузер</label>' : '') + '</div>' +
+      '<p class="small muted" style="margin:10px 0 0">Тақвим: файлро кушоед ва «Илова» / «Add all»-ро пахш кунед — телефон дар ҳамин вақтҳо ҳар рӯз занг мезанад' + (me.examDate ? ' то санаи озмун' : '') + '. Огоҳиномаи браузер танҳо вақте кор мекунад, ки барнома кушода аст.</p></div>';
+  }
+  function vInstall() {
+    const ua = navigator.userAgent || '', ios = /iPhone|iPad|iPod/i.test(ua), android = /Android/i.test(ua);
+    const standalone = window.matchMedia && window.matchMedia('(display-mode: standalone)').matches;
+    if (standalone) return '';
+    const and = '<li><b>Android (Chrome):</b> <a href="' + GH_URL + '">' + GH_URL.replace('https://', '') + '</a>-ро кушоед → ⋮ (се нуқта) → «Насб кардани барнома» / «Add to Home screen».</li>';
+    const iph = '<li><b>iPhone (Safari):</b> ҳамин суроғаро дар Safari кушоед → тугмаи «Мубодила» ⬆ → «Ба экрани асосӣ» / «Add to Home Screen».</li>';
+    return '<div class="card"><h2>📱 Насб дар телефон</h2>' + (installEvt ? '<button class="btn primary" data-act="install">Насб кардан дар ин дастгоҳ</button>' : '') +
+      '<ol style="padding-left:20px;margin:10px 0 0">' + (ios ? iph + and : and + iph) + '<li><b>Бо ҳамаи имкониятҳо (AI ва овоз):</b> барномаи Claude-ро дар телефон кушоед — ин саҳифа дар бахши Artifacts ҳаст.</li></ol>' +
+      (!ON_GH ? '<p class="small muted" style="margin:10px 0 0">Версияи GitHub пешрафтро дар худи телефон нигоҳ медорад; версияи Claude дар ҳамаи дастгоҳҳо ҳамоҳанг аст.</p>' : '') + '</div>';
+  }
+
   // ================= Асосӣ =================
   function ring(pct, label, sub) {
     const r = 50, c = 2 * Math.PI * r;
@@ -371,7 +448,8 @@
     const learned = QS.filter(q => level(q.id) === 'learned').length, learning = QS.filter(q => level(q.id) === 'learning').length;
     const h = new Date().getHours(); const hi = h < 12 ? 'Субҳ ба хайр' : h < 18 ? 'Рӯз ба хайр' : 'Шом ба хайр';
     const P = plan();
-    let x = '<section class="hero"><div><p>' + hi + ',</p><h1>' + esc(acct.name) + '</h1><p>' +
+    const dr = dueReminder();
+    let x = (dr ? '<div class="card" style="border-color:var(--accent);display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap"><b>⏰ Вақти машқ (' + dr + ') расид!</b><button class="btn primary sm" data-act="start-daily">Ҳозир оғоз</button></div>' : '') + '<section class="hero"><div><p>' + hi + ',</p><h1>' + esc(acct.name) + '</h1><p>' +
       (done >= goal ? 'Ҳадафи имрӯза иҷро шуд — офарин! Метавонед боз машқ кунед.' : 'Имрӯз боз ' + (goal - done) + ' савол то ҳадаф. Такрор лозим: ' + due + '.') + '</p>' +
       '<button class="btn primary" data-act="start-daily">▶ Машқи имрӯза</button></div>' + ring(done / goal, done + '/' + goal, 'имрӯз') + '</section>';
     x += '<div class="grid3"><div class="stat"><span>Ёд гирифта</span><b style="color:var(--ok)">' + learned + '</b></div><div class="stat"><span>Дар омӯзиш</span><b style="color:var(--warn)">' + learning + '</b></div><div class="stat"><span>Нав</span><b>' + (QS.length - learned - learning) + '</b></div></div>';
@@ -722,6 +800,7 @@
     const hist = me.history.slice(-15).reverse();
     const nm = { test: 'Тест', mock: 'Имтиҳон', 'quiz-tf': 'Рост ё нодуруст', 'quiz-rev': 'Саволро ёбед', 'quiz-gap': 'Ҷойи холӣ' };
     if (hist.length) x += '<div class="card"><h2>Таърих</h2><table><tr><th>Сана</th><th>Навъ</th><th>Натиҷа</th></tr>' + hist.map(h => '<tr><td>' + fmtDate(h.d) + '</td><td>' + (nm[h.type] || esc(h.type)) + '</td><td>' + h.s + ' / ' + h.n + '</td></tr>').join('') + '</table></div>';
+    x += vReminders() + vInstall();
     x += '<div class="card"><h2>Ҳисоби ман</h2><p class="small muted" style="margin-top:0">' + esc(acct.email) + (Store.mode === 'cloud' ? ' · 🔒 дар ҳамаи дастгоҳҳо ҳамоҳанг мешавад' : '') + '</p>' +
       '<div class="grid2"><div><label for="sg">Ҳадафи рӯз</label><select id="sg">' + [10, 20, 30, 50, 80].map(v => '<option' + (v === me.goal ? ' selected' : '') + '>' + v + '</option>').join('') + '</select></div><div><label for="sx">Санаи озмун</label><input id="sx" type="date" value="' + esc(me.examDate || '') + '"></div></div>' +
       '<label for="sn">Ном</label><div class="row" style="flex-wrap:nowrap"><input id="sn" type="text" maxlength="40" value="' + esc(acct.name) + '"><button class="btn" data-act="save-name">Сабт</button></div>' +
@@ -732,6 +811,13 @@
     afterFns.push(() => {
       $('#sg').onchange = e => { me.goal = parseInt(e.target.value, 10); saveMe(); toast('Ҳадаф: ' + me.goal); render(); };
       $('#sx').onchange = e => { me.examDate = e.target.value; saveMe(); toast('Санаи озмун сабт шуд'); };
+      const upd = (k, v) => { me.rem = Object.assign({}, me.rem, { [k]: v }); saveMe(); render(); };
+      const bind = (id, k) => { const el = $(id); if (el) el.onchange = () => upd(k, el.value); };
+      bind('#rt', 'times'); bind('#re2', 'every'); bind('#rf', 'from'); bind('#rto', 'to');
+      const nt = $('#rn2'); if (nt) nt.onchange = async () => {
+        if (nt.checked) { let p = 'denied'; try { p = await Notification.requestPermission(); } catch (e) { } if (p !== 'granted') { nt.checked = false; return toast('Браузер иҷозати огоҳинома надод'); } }
+        upd('notify', nt.checked); toast(nt.checked ? 'Огоҳиномаҳо фаъол шуданд' : 'Огоҳиномаҳо хомӯш шуданд');
+      };
     });
     return x;
   }
@@ -758,6 +844,9 @@
     'quick-wrong'() { const pool = scopePool('wrong'); if (!pool.length) return toast('Ҳоло хато нест — аввал машқ ё тест кунед'); S.practice = buildPractice('wrong', Math.min(30, pool.length)); S.tab = 'practice'; render(); },
     'practice-cat'(a) { S.practice = buildPractice('cat:' + a, 20); S.tab = 'practice'; render(); window.scrollTo(0, 0); },
     'set-goal'(a) { me.goal = parseInt(a, 10); saveMe(); toast('Ҳадафи нав: ' + me.goal); render(); },
+    'rem-mode'(a) { me.rem = Object.assign({}, me.rem, { mode: a }); saveMe(); render(); },
+    async 'rem-ics'() { const ok = await saveFile('ozmun-yodraskuni.ics', buildIcs(), 'text/calendar'); toast(ok ? 'Файли тақвим тайёр — онро кушоед ва илова кунед' : 'Файл сабт нашуд'); },
+    async install() { if (!installEvt) return; installEvt.prompt(); try { await installEvt.userChoice; } catch (e) { } installEvt = null; render(); },
     'save-exam'() { const v = $('#exd').value; if (!v) return toast('Санаро интихоб кунед'); me.examDate = v; saveMe(); render(); },
     'practice-start'() { const sc = $('#ps').value, n = parseInt($('#pn').value, 10); S.lastScope = sc; const P = buildPractice(sc, n); if (!P.queue.length) return toast('Дар ин доира савол нест'); S.practice = P; render(); },
     'practice-show'() { const t = $('#typed'); if (t) S.practice.typed = t.value; if (DICT.on && CAP.dict) CAP.dict.stop().catch(() => { }); S.practice.shown = true; render(); },
