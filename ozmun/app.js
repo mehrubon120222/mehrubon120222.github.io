@@ -103,11 +103,13 @@
     local() { const d = lget(LKEY, null); return d && d.accounts ? d : { accounts: {}, progress: {}, settings: {} }; },
     base() { return 'data/users/' + this.uid; },
     async init() {
-      const [db, user] = await Promise.all([useCap('db', 12000), useCap('user', 12000)]);
+      if (!window.claude || typeof window.claude.use !== 'function') { this.why = 'no-claude'; return; }
+      const [db, user] = await Promise.all([useCap('db', 60000), useCap('user', 60000)]);
+      if (!db || !user) { this.why = !db ? 'no-db' : 'no-user'; }
       if (db && user && typeof user.id === 'function') {
         let canWrite = null; try { canWrite = await withTimeout(user.can('data.write'), 6000); } catch (e) { }
         try { const uid = await withTimeout(user.id(), 8000); if (uid && uid !== '__timeout' && canWrite !== false) { CAP.db = db; CAP.user = user; this.uid = uid; this.mode = 'cloud'; } } catch (e) { }
-        if (this.mode !== 'cloud') CAP.user = user; // меҳмони берун аз ташкилот: маълумот дар браузер
+        if (this.mode !== 'cloud') { CAP.user = user; this.why = canWrite === false ? 'read-only' : 'no-id'; } // меҳмони берун аз ташкилот: маълумот дар браузер
         if (this.mode === 'cloud') { try { const m = await withTimeout(user.me(), 5000); if (m && m !== '__timeout' && m.email) this.claudeEmail = String(m.email); } catch (e) { } }
       }
     },
@@ -882,7 +884,7 @@
     if (hist.length) x += '<div class="card"><h2>Таърих</h2><table><tr><th>Сана</th><th>Навъ</th><th>Натиҷа</th></tr>' + hist.map(h => '<tr><td>' + fmtDate(h.d) + '</td><td>' + (nm[h.type] || esc(h.type)) + '</td><td>' + h.s + ' / ' + h.n + '</td></tr>').join('') + '</table></div>';
     if (ACTV.admin) x += '<div class="card" style="border-color:var(--brand)"><div class="row between"><div><h2 style="margin:0">🛡 Панели маъмур</h2><p class="small muted" style="margin:4px 0 0">Кӣ ворид шуд ва чӣ қадар вақт истифода мебарад</p></div><button class="btn primary" data-act="tab" data-arg="admin">Кушодан</button></div></div>';
     x += vReminders() + vInstall();
-    x += '<div class="card"><h2>Ҳисоби ман</h2><p class="small muted" style="margin-top:0">' + esc(acct.email) + (Store.mode === 'cloud' ? ' · 🔒 дар ҳамаи дастгоҳҳо ҳамоҳанг мешавад' : '') + '</p>' +
+    x += '<div class="card"><h2>Ҳисоби ман</h2><p class="small muted" style="margin-top:0">' + esc(acct.email) + (Store.mode === 'cloud' ? ' · ☁️ дар сервер нигоҳ дошта мешавад, дар ҳамаи дастгоҳҳо ҳамоҳанг' : ' · ⚠️ танҳо дар ҳамин браузер (сервер пайваст нашуд' + (Store.why ? ': ' + Store.why : '') + ')') + '</p>' +
       '<div class="grid2"><div><label for="sg">Ҳадафи рӯз</label><select id="sg">' + [10, 20, 30, 50, 80].map(v => '<option' + (v === me.goal ? ' selected' : '') + '>' + v + '</option>').join('') + '</select></div><div><label for="sx">Санаи озмун</label><input id="sx" type="date" value="' + esc(me.examDate || '') + '"></div></div>' +
       '<label for="sn">Ном</label><div class="row" style="flex-wrap:nowrap"><input id="sn" type="text" maxlength="40" value="' + esc(acct.name) + '"><button class="btn" data-act="save-name">Сабт</button></div>' +
       '<label for="sp">Пароли нав</label><div class="row" style="flex-wrap:nowrap"><div class="pw" style="flex:1"><input id="sp" type="password" autocomplete="new-password" placeholder="на камтар аз 6 аломат"><button type="button" data-act="pw-toggle" data-arg="sp" aria-label="Паролро нишон додан">' + I.eye + '</button></div><button class="btn" data-act="save-pin">Иваз</button></div>' +
@@ -996,14 +998,39 @@
   window.addEventListener('pagehide', () => { actFlush(); if (Store.mode === 'cloud') Store.flush(); });
 
   // ================= оғоз =================
-  (async function boot() {
-    await Store.init();
+  // Ҳисобҳои дар браузер сохташударо ба сервер мегузаронад (агар он ҷо набошанд)
+  async function migrateLocalToCloud() {
+    const loc = lget(LKEY, null); if (!loc || !loc.accounts) return 0;
+    let n = 0; const cloud = await Store.accounts();
+    for (const a of Object.values(loc.accounts)) {
+      if (cloud.some(c => c.id === a.id || (c.email || '').toLowerCase() === (a.email || '').toLowerCase())) continue;
+      try { await Store.saveAccount(a); const pr = loc.progress && loc.progress[a.id]; if (pr) await CAP.db.doc(Store.base() + '/p_' + a.id).set(JSON.parse(JSON.stringify(pr))); n++; } catch (e) { }
+    }
+    return n;
+  }
+  async function afterStore() {
+    if (Store.mode === 'cloud') { const n = await migrateLocalToCloud(); if (n) toast('Ҳисоби шумо ба сервер гузаронида шуд'); }
     try { SET = Object.assign({}, lget('ozmun.settings', {}), await Store.settings()); } catch (e) { SET = lget('ozmun.settings', {}) || {}; }
     const remId = lget('ozmun.remember', null) || SET.remember;
-    if (remId) {
-      try { const a = (await Store.accounts()).find(x => x.id === remId); if (a) return startSession(a, true); } catch (e) { }
+    if (remId) { try { const a = (await Store.accounts()).find(x => x.id === remId); if (a) return startSession(a, true); } catch (e) { } }
+    // агар дар хотир надошт, вале дар сервер танҳо як ҳисоб бошад — почтаро пур мекунем
+    if (Store.mode === 'cloud' && !SET.lastEmail) { try { const l = await Store.accounts(); if (l.length === 1) SET.lastEmail = l[0].email; } catch (e) { } }
+    if (!acct) renderAuth();
+  }
+  (async function boot() {
+    const initP = Store.init();
+    const first = await withTimeout(initP, 9000);
+    if (first === '__timeout') {
+      app.innerHTML = '<div class="splash"><img src="icon.svg" width="72" height="72" alt=""><p>Озмун</p><span>Пайваст шудан ба сервер…</span><button class="btn" style="margin-top:18px" id="skip">Бе сервер давом додан</button></div>';
+      const skipped = await new Promise(res => { $('#skip').onclick = () => res(true); initP.then(() => res(false)); });
+      if (skipped) {
+        await afterStore(); if (Store.mode === 'local') preloadCaps();
+        // агар сервер баъдтар пайваст шавад — ба он мегузарем
+        initP.then(async () => { if (Store.mode === 'cloud') { const n = await migrateLocalToCloud(); toast(n ? 'Пайваст шуд — ҳисоб ба сервер гузаронида шуд' : 'Ба сервер пайваст шуд'); if (!acct) afterStore(); else if (me) Store.saveProgress(acct.id, me); } });
+        return;
+      }
     }
-    renderAuth();
+    await afterStore();
     if (Store.mode === 'local') preloadCaps();
   })();
   try { if ('serviceWorker' in navigator && location.protocol === 'https:' && /github\.io$/.test(location.hostname)) navigator.serviceWorker.register('sw.js').catch(() => { }); } catch (e) { }
